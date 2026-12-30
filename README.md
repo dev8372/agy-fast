@@ -9,9 +9,11 @@
 ```text
 agy-fast/
 ├── plugin.json               # Antigravity 插件清单（元数据）
-├── mcp_config.json           # 插件内联 MCP 服务配置
+├── mcp_config.json           # 插件内联 MCP 服务配置（使用 ${PLUGIN_ROOT}）
 ├── hooks.json                # 插件内联 SessionStart 钩子配置
-├── AGENTS.md                 # 紧凑工具 Schema 与混合路由规则
+├── AGENTS.md                 # 紧凑工具 Schema 与混合路由规则（仓库根副本）
+├── rules/
+│   └── AGENTS.md             # Antigravity 原生插件自动加载的全局路由规则
 ├── README.md                 # 项目说明、挂载与本地测试文档
 ├── .gitignore                # 隐私、密钥、缓存与日志隔离规则
 ├── hooks/
@@ -45,12 +47,12 @@ agy-fast/
 
 > 以下示例均使用占位符路径 `<PATH_TO_AGY_FAST>` 或相对路径，请替换为你的实际仓库位置。
 
-### 方式一：作为原生插件挂载（推荐，同时激活 MCP + Hook）
+### 方式一：作为原生插件挂载（推荐，同时激活 MCP + Hook + 全局规则）
 
-1. 将本仓库复制或创建符号链接至 Antigravity 的插件发现目录之一：
+1. 将本仓库复制或创建符号链接/目录联接至 Antigravity 的插件发现目录之一：
    - **全局挂载**（所有项目可用）：`~/.gemini/config/plugins/agy-fast/`
    - **项目级挂载**（仅当前项目可用）：`<YOUR_PROJECT>/.agents/plugins/agy-fast/`
-2. 如需让规则随插件自动生效，可将根目录的 `AGENTS.md` 复制或链接到插件内 `rules/AGENTS.md`（或直接放在你的目标项目根目录）。
+2. 插件内的 `mcp_config.json`（使用 `${PLUGIN_ROOT}`）、`hooks.json` 与 `rules/AGENTS.md` 均已就绪，挂载后无需额外手动拷贝。
 3. 打开 Antigravity 的 **Customizations / Plugins** 面板，确认 `agy-fast` 已列出并处于启用状态；首次新增插件目录时，如面板未立即刷新，刷新界面或重启客户端即可。
 
 ### 方式二：单独挂载 MCP Server 与 Hook
