@@ -5,7 +5,7 @@
  * 模块职责：
  *   Antigravity SessionStart 生命周期钩子脚本。
  *   在会话启动时以 ≤1.5KB（1536 字节 UTF-8）的紧凑体积输出工作区上下文快照，
- *   包含：Git 分支与状态摘要、2 层目录树、package.json 脚本清单，并附带 4 小时本地缓存。
+ *   包含：Git 分支与状态摘要、2 层目录树、package.json 脚本清单，并附带自动过期的本地缓存。
  *
  * 输入输出：
  *   - 协议模式（Antigravity Hook 触发）：
@@ -13,33 +13,47 @@
  *     向 stdout 输出严格符合 Antigravity SessionStart protojson 规范的对象：
  *     `{ "injectSteps": [{ "systemMessage": { "systemMessage": "..." } }] }`。
  *   - CLI 调试模式（终端直接执行或传入 `--raw`）：
- *     直接向 stdout 输出纯文本摘要；支持 `--no-cache` 与 `--cwd <dir>` 参数。
+ *     直接向 stdout 输出纯文本摘要；支持 `--no-cache`、`--local-cache`、`--cwd <dir>`。
  *   - 所有诊断日志严格写入 stderr，避免污染 stdout 协议帧。
  *
  * 核心设计思路与边界条件：
  *   1. 1.5KB 体积硬预算：
- *      SessionStart 注入的内容会常驻会话上下文，若不设上限在大型 monorepo 中容易撑爆
- *      初始 prompt。本脚本先对目录树每层条目做限流折叠，再在组装后校验 UTF-8 字节数，
- *      超限时按“目录树尾部 → 整体安全截断”策略严格压回 1536 字节以内。
- *   2. 4 小时缓存 + 轻量指纹：
- *      默认在工作区写入 `.agy-fast-cache.json`（已被 `.gitignore` 忽略），有效期 4 小时。
- *      同时采集 `package.json` 与 `.git/HEAD` 的 mtime 作为轻量指纹：既避免每次开新会话
- *      重复扫描磁盘与拉起 git 进程，又能在切换分支或增改 npm scripts 时及时失效。
- *   3. 优雅降级：
- *      非 Git 仓库、未安装 git、无 package.json 或工作区只读（无法写缓存）均不报错中断。
+ *      SessionStart 注入内容会常驻会话上下文，若不设上限在大型 monorepo 中容易撑爆
+ *      初始 prompt。本脚本先对目录树每层条目做限流折叠，再按 UTF-8 字节数安全裁剪，
+ *      确保始终 ≤1536 字节。
+ *   2. 零项目污染的外部缓存 + 自动清理（GC）：
+ *      默认优先使用 Antigravity 注入的 `PLUGIN_DATA` 持久化目录，否则回退至系统临时目录
+ *      `os.tmpdir()/agy-fast-session-cache/`，按工作区路径 SHA-256 哈希命名缓存文件，
+ *      绝不在业务仓库中残留未跟踪文件（传 `--local-cache` 时才回退工作区 `.agy-fast-cache.json`）。
+ *      写入缓存时自动清理超过 7 天的陈旧缓存文件，防止长期运行产生磁盘冗余。
+ *   3. 实时性指纹 + 可调 TTL（默认 30 分钟）：
+ *      默认缓存 30 分钟（可通过环境变量 `AGY_FAST_CACHE_TTL_MIN` 在 1~1440 分钟间调整），
+ *      并并发采集工作区根目录、`package.json`、`.git/HEAD`、`.git/index`、`.git/logs/HEAD`
+ *      的 mtime 作为轻量指纹：新增/删除顶层目录、切换分支、暂存/提交或修改 scripts 均会
+ *      毫秒级触发失效刷新。
+ *   4. 优雅降级：
+ *      非 Git 仓库、未安装 git、无 package.json 或缓存目录只读均不报错中断。
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
 /** 摘要文本硬上限：1.5KB（UTF-8 字节） */
 const MAX_SUMMARY_BYTES = 1536;
-/** 本地缓存过期时间：4 小时（毫秒） */
-const CACHE_TTL_MS = 4 * 60 * 60 * 1000;
-/** 本地缓存文件名（与 .gitignore 保持一致） */
-const CACHE_FILENAME = '.agy-fast-cache.json';
-const CACHE_SCHEMA_VERSION = 1;
+/** 默认缓存过期时间：30 分钟（毫秒），可通过 AGY_FAST_CACHE_TTL_MIN 覆盖 */
+const DEFAULT_CACHE_TTL_MIN = 30;
+const MIN_CACHE_TTL_MIN = 1;
+const MAX_CACHE_TTL_MIN = 1440;
+/** 外部缓存目录中陈旧缓存自动清理阈值：7 天（毫秒） */
+const STALE_CACHE_GC_MS = 7 * 24 * 60 * 60 * 1000;
+/** 单次 GC 最多扫描的文件数，避免阻塞会话启动 */
+const MAX_GC_SCAN_FILES = 100;
+/** 兼容模式（--local-cache）下的工作区缓存文件名 */
+const LOCAL_CACHE_FILENAME = '.agy-fast-cache.json';
+const CACHE_SCHEMA_VERSION = 2;
 
 /** 2 层目录树必须忽略的目录与文件 */
 const IGNORED_ENTRIES = new Set([
@@ -48,7 +62,7 @@ const IGNORED_ENTRIES = new Set([
   'dist',
   '.venv',
   '.cache',
-  CACHE_FILENAME,
+  LOCAL_CACHE_FILENAME,
 ]);
 
 /** 目录树每层展示上限，避免大仓库把预算全部吃掉 */
@@ -69,14 +83,31 @@ function warnStderr(message) {
 }
 
 /**
- * 解析命令行参数（支持 `--raw`、`--no-cache`、`--cwd <dir>`）。
+ * 解析缓存有效期（毫秒）：优先读取环境变量 `AGY_FAST_CACHE_TTL_MIN`，非法值回退 30 分钟。
+ *
+ * @returns {number} TTL（毫秒）
+ */
+function resolveCacheTtlMs() {
+  const raw = process.env.AGY_FAST_CACHE_TTL_MIN;
+  if (raw !== undefined && raw.trim() !== '') {
+    const minutes = Number(raw);
+    if (Number.isFinite(minutes) && minutes >= MIN_CACHE_TTL_MIN && minutes <= MAX_CACHE_TTL_MIN) {
+      return Math.round(minutes * 60 * 1000);
+    }
+  }
+  return DEFAULT_CACHE_TTL_MIN * 60 * 1000;
+}
+
+/**
+ * 解析命令行参数（支持 `--raw`、`--no-cache`、`--local-cache`、`--cwd <dir>`）。
  *
  * @param {string[]} argv - `process.argv.slice(2)`
- * @returns {{ raw: boolean, noCache: boolean, cliCwd: string }}
+ * @returns {{ raw: boolean, noCache: boolean, localCache: boolean, cliCwd: string }}
  */
 function parseCliArgs(argv) {
   let raw = false;
   let noCache = false;
+  let localCache = false;
   let cliCwd = '';
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -85,12 +116,45 @@ function parseCliArgs(argv) {
       raw = true;
     } else if (arg === '--no-cache') {
       noCache = true;
+    } else if (arg === '--local-cache') {
+      localCache = true;
     } else if (arg === '--cwd' && argv[i + 1]) {
       cliCwd = argv[i + 1];
       i += 1;
     }
   }
-  return { raw, noCache, cliCwd };
+  return { raw, noCache, localCache, cliCwd };
+}
+
+/**
+ * 解析当前工作区对应的缓存文件路径与外部缓存目录。
+ * 为什么默认不写入工作区根目录：全局挂载插件后，在其他仓库写入 `.agy-fast-cache.json`
+ * 会产生 `git status` 未跟踪噪声；优先放入 `PLUGIN_DATA` 或系统临时目录可实现零项目污染。
+ *
+ * @param {string} workDir - 工作区绝对路径
+ * @param {boolean} useLocalCache - 是否显式要求写入工作区目录
+ * @returns {{ cachePath: string, gcDir: string | null }}
+ */
+function resolveCacheLocation(workDir, useLocalCache) {
+  if (useLocalCache) {
+    return {
+      cachePath: path.join(workDir, LOCAL_CACHE_FILENAME),
+      gcDir: null,
+    };
+  }
+
+  const pluginData = typeof process.env.PLUGIN_DATA === 'string' ? process.env.PLUGIN_DATA.trim() : '';
+  const cacheDir = pluginData
+    ? path.join(pluginData, 'session-cache')
+    : path.join(os.tmpdir(), 'agy-fast-session-cache');
+
+  // Windows 路径大小写不敏感，统一规范后再计算哈希，避免同一项目产生多份缓存
+  const normalizedKey = process.platform === 'win32' ? workDir.toLowerCase() : workDir;
+  const hash = crypto.createHash('sha256').update(normalizedKey).digest('hex').slice(0, 16);
+  return {
+    cachePath: path.join(cacheDir, `${hash}.json`),
+    gcDir: cacheDir,
+  };
 }
 
 /**
@@ -148,14 +212,14 @@ function readHookStdinPayload() {
 }
 
 /**
- * 读取指定文件的 mtimeMs（不存在时返回 0），用于低成本构建缓存指纹。
+ * 读取指定路径的 mtimeMs（不存在时返回 0），用于低成本构建缓存指纹。
  *
- * @param {string} filePath - 文件绝对路径
+ * @param {string} targetPath - 文件或目录绝对路径
  * @returns {Promise<number>}
  */
-async function safeMtimeMs(filePath) {
+async function safeMtimeMs(targetPath) {
   try {
-    const st = await fs.stat(filePath);
+    const st = await fs.stat(targetPath);
     return Math.floor(st.mtimeMs);
   } catch {
     return 0;
@@ -163,18 +227,22 @@ async function safeMtimeMs(filePath) {
 }
 
 /**
- * 生成轻量缓存指纹（跟踪目录变更、分支切换与 package.json 修改）。
+ * 生成轻量实时指纹：跟踪顶层目录增删、package.json 修改与 Git 分支/暂存/提交变更。
+ * 为什么纳入工作区根目录与 `.git/logs/HEAD`：仅 5 次并发 stat（<1ms），即可覆盖
+ * 绝大多数会导致 2 层目录树或 Git 状态过期的操作，避免等待 TTL 到期。
  *
  * @param {string} workDir - 工作区绝对路径
  * @returns {Promise<string>}
  */
 async function computeFingerprint(workDir) {
-  const [pkgMtime, gitHeadMtime, gitIndexMtime] = await Promise.all([
+  const [rootDirMtime, pkgMtime, gitHeadMtime, gitIndexMtime, gitLogsHeadMtime] = await Promise.all([
+    safeMtimeMs(workDir),
     safeMtimeMs(path.join(workDir, 'package.json')),
     safeMtimeMs(path.join(workDir, '.git', 'HEAD')),
     safeMtimeMs(path.join(workDir, '.git', 'index')),
+    safeMtimeMs(path.join(workDir, '.git', 'logs', 'HEAD')),
   ]);
-  return `v${CACHE_SCHEMA_VERSION}:${pkgMtime}:${gitHeadMtime}:${gitIndexMtime}`;
+  return `v${CACHE_SCHEMA_VERSION}:${rootDirMtime}:${pkgMtime}:${gitHeadMtime}:${gitIndexMtime}:${gitLogsHeadMtime}`;
 }
 
 /**
@@ -208,26 +276,69 @@ async function readValidCache(cachePath, workDir, fingerprint) {
 }
 
 /**
- * 写入本地 4 小时缓存文件（写入失败时仅记 stderr 告警，不影响主流程）。
+ * 清理外部缓存目录中超过 7 天未更新的过期缓存文件，防止长期积累磁盘冗余。
+ *
+ * @param {string} gcDir - 外部缓存目录绝对路径
+ * @param {string} currentCachePath - 本次刚写入的缓存文件路径（跳过清理）
+ * @returns {Promise<void>}
+ */
+async function pruneStaleCacheFiles(gcDir, currentCachePath) {
+  let entries;
+  try {
+    entries = await fs.readdir(gcDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+
+  const now = Date.now();
+  let scanned = 0;
+
+  for (const entry of entries) {
+    if (scanned >= MAX_GC_SCAN_FILES) break;
+    if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+    scanned += 1;
+
+    const fullPath = path.join(gcDir, entry.name);
+    if (fullPath === currentCachePath) continue;
+
+    try {
+      const st = await fs.stat(fullPath);
+      if (now - st.mtimeMs > STALE_CACHE_GC_MS) {
+        await fs.unlink(fullPath);
+      }
+    } catch {
+      // 并发删除或权限异常时静默跳过
+    }
+  }
+}
+
+/**
+ * 写入本地缓存文件并按需触发陈旧缓存清理（失败时仅记 stderr 告警，不影响主流程）。
  *
  * @param {string} cachePath - 缓存文件路径
+ * @param {string | null} gcDir - 外部缓存目录（null 表示不执行目录级 GC）
  * @param {string} workDir - 工作区路径
  * @param {string} fingerprint - 轻量指纹
  * @param {string} summary - 最终生成的摘要文本
+ * @param {number} ttlMs - 缓存有效期（毫秒）
  * @returns {Promise<void>}
  */
-async function writeCache(cachePath, workDir, fingerprint, summary) {
+async function writeCache(cachePath, gcDir, workDir, fingerprint, summary, ttlMs) {
   const now = Date.now();
   const payload = {
     version: CACHE_SCHEMA_VERSION,
     cwd: workDir,
     fingerprint,
     createdAt: now,
-    expiresAt: now + CACHE_TTL_MS,
+    expiresAt: now + ttlMs,
     summary,
   };
   try {
+    await fs.mkdir(path.dirname(cachePath), { recursive: true });
     await fs.writeFile(cachePath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+    if (gcDir) {
+      await pruneStaleCacheFiles(gcDir, cachePath);
+    }
   } catch (err) {
     warnStderr(`跳过写入缓存文件（目录可能只读）: ${err.message}`);
   }
@@ -408,7 +519,7 @@ function clampToUtf8Bytes(text, maxBytes) {
   const suffix = '\n...[trimmed to 1.5KB budget]';
   const targetBytes = Math.max(64, maxBytes - Buffer.byteLength(suffix, 'utf8'));
 
-  // 按字符逐次回退，保证不会切坏多字节 UTF-8 中文字符
+  // 按字符二分回退，保证不会切坏多字节 UTF-8 中文字符
   let low = 0;
   let high = text.length;
   while (low < high) {
@@ -474,7 +585,7 @@ async function buildSessionSummary(workDir) {
  * 脚本主入口。
  */
 async function main() {
-  const { raw, noCache, cliCwd } = parseCliArgs(process.argv.slice(2));
+  const { raw, noCache, localCache, cliCwd } = parseCliArgs(process.argv.slice(2));
   const hookPayload = await readHookStdinPayload();
 
   // 决定目标工作区：优先 CLI --cwd，其次 Hook 传入的 cwd / workspacePaths[0]，最后 process.cwd()
@@ -492,8 +603,9 @@ async function main() {
     targetDir = path.resolve(hookPayload.workspacePaths[0]);
   }
 
-  const cachePath = path.join(targetDir, CACHE_FILENAME);
+  const { cachePath, gcDir } = resolveCacheLocation(targetDir, localCache);
   const fingerprint = await computeFingerprint(targetDir);
+  const ttlMs = resolveCacheTtlMs();
 
   let summary = null;
   if (!noCache) {
@@ -502,7 +614,7 @@ async function main() {
 
   if (!summary) {
     summary = await buildSessionSummary(targetDir);
-    await writeCache(cachePath, targetDir, fingerprint, summary);
+    await writeCache(cachePath, gcDir, targetDir, fingerprint, summary, ttlMs);
   }
 
   // 若来自 Antigravity Hook 协议调用且未指定 --raw，输出严格符合 SessionStart 规范的 JSON

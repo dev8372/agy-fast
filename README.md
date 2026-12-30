@@ -17,7 +17,7 @@ agy-fast/
 ├── README.md                 # 项目说明、挂载与本地测试文档
 ├── .gitignore                # 隐私、密钥、缓存与日志隔离规则
 ├── hooks/
-│   └── session-start.mjs     # ≤1.5KB 会话启动摘要（Git + 2层目录树 + scripts，4h缓存）
+│   └── session-start.mjs     # ≤1.5KB 会话启动摘要（Git + 2层目录树 + scripts，隔离缓存 + 自动清理）
 └── mcp/
     ├── server.mjs            # 手写零依赖 JSON-RPC 2.0 MCP 服务（stdin/stdout NDJSON）
     └── tools/
@@ -95,11 +95,11 @@ agy-fast/
 ### 1. 测试会话启动 Hook（CLI 纯文本模式 & Antigravity JSON 协议模式）
 
 ```bash
-# 直接运行：以纯文本输出 ≤1.5KB 摘要（便于人工检查内容与缓存）
-node hooks/session-start.mjs
+# 直接运行：以纯文本输出 ≤1.5KB 摘要（缓存默认写入 PLUGIN_DATA 或系统临时目录，不污染工作区）
+node hooks/session-start.mjs --raw
 
-# 强制跳过 4 小时缓存刷新
-node hooks/session-start.mjs --no-cache
+# 强制跳过缓存刷新（默认 30 分钟过期，可通过环境变量 AGY_FAST_CACHE_TTL_MIN 调整，1~1440）
+node hooks/session-start.mjs --raw --no-cache
 
 # 模拟 Antigravity SessionStart stdin 协议，校验 strict protojson 输出
 echo '{"cwd":".","hookEventName":"SessionStart"}' | node hooks/session-start.mjs
@@ -135,7 +135,7 @@ printf '%s\n' \
 - **路径越界防护**：`batch_search`、`quick_outline` 与 `apply_edits` 默认将相对路径限制在当前 `cwd` 工作区内，拒绝 `..` 目录穿越攻击。
 - **写入安全**：`apply_edits` 在 `atomic` 模式下先在内存中完整验证所有替换项，落盘时采用临时文件原子重命名并保留原文件权限与换行符；若落盘中途发生异常，自动回滚已写入文件。
 - **命令与体积熔断**：`run_checks` 限制最大并发数（12）、强制超时终止并截断过长输出；`batch_search` 限制最大查询数（20）与单条结果字节上限，避免内存或上下文溢出。
-- **敏感信息隔离**：内置 `.gitignore` 已默认屏蔽 `.env*`、密钥文件（`*.pem`、`*.key` 等）、本地缓存（`.agy-fast-cache.json`）及私有目录（`private/`、`secrets/`）。
+- **零工作区污染与隐私隔离**：`session-start.mjs` 缓存默认写入 `PLUGIN_DATA` 或系统临时目录并自动清理超过 7 天的旧缓存，不会在业务仓库生成未跟踪文件；内置 `.gitignore` 同时屏蔽 `.env*`、密钥文件（`*.pem`、`*.key` 等）、本地缓存与私有目录（`private/`、`secrets/`）。
 
 ---
 
