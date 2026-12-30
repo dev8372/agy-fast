@@ -1,0 +1,35 @@
+# ==============================================================================
+# agy-fast .gitignore
+# 严格隔离密钥、缓存、日志、私有文档及本地 IDE/系统临时文件
+# ==============================================================================
+
+# 1. 环境变量与密钥凭证
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+credentials/
+
+# 2. 本地运行缓存与日志
+.agy-fast-cache.json
+*.log
+logs/
+tmp/
+.cache/
+
+# 3. 私有文档与个人本地配置
+private/
+docs/private/
+*.local.json
+*.local.md
+settings.local.json
+
+# 4. 依赖目录与系统/编辑器垃圾文件
+node_modules/
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,15 @@
+{
+  "name": "agy-fast",
+  "displayName": "AGY Fast",
+  "version": "0.1.0",
+  "description": "零依赖本地 Node.js (ESM) 混合执行插件：提供合批搜索、快速符号大纲与切片读取、跨文件原子修改、并发检查折叠及轻量会话启动上下文注入。",
+  "author": {
+    "name": "agy-fast contributors"
+  },
+  "repository": "https://github.com/dev8372/agy-fast",
+  "suggestedPrompts": [
+    "用 batch_search 同时检索项目里的配置入口、路由定义和错误处理逻辑",
+    "用 quick_outline 提取核心源码文件的符号大纲并切片读取关键函数",
+    "用 run_checks 并发执行 lint、类型检查与单元测试并输出精简失败摘要"
+  ]
+}
